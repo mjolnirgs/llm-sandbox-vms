@@ -1,0 +1,244 @@
+#!/bin/bash
+# sandbox-refresh: keep the LLM sandbox VMs' "clean" snapshots up to date.
+#
+# For each sandbox VM it:
+#   1. rolls the VM back to its "clean" snapshot (anything the model left behind is discarded),
+#   2. counts pending updates in that clean state and reads the snapshot's age,
+#   3. if the snapshot is old or many updates are pending: updates, reboots, checks the VM,
+#      then replaces the "clean" snapshot. If anything fails, the VM is rolled back and the
+#      old snapshot is kept.
+#
+# Runs on the Proxmox host. SSH goes through the OpenWebUI container (OWUI_CT), the only
+# address the sandbox firewall lets in.
+#
+# Part of https://github.com/mjolnirgs/llm-sandbox-vms (MIT licence)
+#
+# Usage: sandbox-refresh [--force] [--check] [--vm VMID]
+#   --force   refresh every VM regardless of age and pending count
+#   --check   only report age and pending counts (still rolls back to "clean" to measure it)
+#   --vm ID   only this VM (200-204)
+
+set -uo pipefail
+
+NODE="$(hostname -s)"
+OWUI_CT=100
+SSH_KEY="/root/.ssh/sandbox_ed25519"
+SNAP="clean"
+MAX_AGE_DAYS=14
+MIN_PENDING=20
+STATE_DIR="/var/lib/sandbox-refresh"
+
+# Local overrides (NODE, OWUI_CT, MAX_AGE_DAYS, MIN_PENDING, ...)
+if [ -r /etc/default/sandbox-refresh ]; then
+    # shellcheck source=/dev/null
+    . /etc/default/sandbox-refresh
+fi
+
+# vmid:ip:package-manager
+SANDBOXES=(
+    "200:10.99.0.200:dnf"
+    "201:10.99.0.201:dnf"
+    "202:10.99.0.202:apt"
+    "203:10.99.0.203:apt"
+    "204:10.99.0.204:apt"
+)
+
+FORCE=0
+CHECK_ONLY=0
+ONLY_VM=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force) FORCE=1 ;;
+        --check) CHECK_ONLY=1 ;;
+        --vm) shift; ONLY_VM="${1:-}" ;;
+        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+log() {
+    echo "$(date '+%F %T') $*"
+}
+
+# Run a command in a sandbox through CT 100. Extra input on stdin is passed through.
+vssh() {
+    local ip="$1"
+    shift
+    pct exec "$OWUI_CT" -- ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=10 -o ServerAliveInterval=15 "sandbox@${ip}" "$@"
+}
+
+wait_ssh() {
+    local ip="$1" limit="$2" waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        if vssh "$ip" true </dev/null >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
+    return 1
+}
+
+snap_age_days() {
+    local vmid="$1"
+    pvesh get "/nodes/${NODE}/qemu/${vmid}/snapshot" --output-format json 2>/dev/null |
+        python3 -c '
+import json, sys, time
+snaps = [s for s in json.load(sys.stdin) if s.get("name") == sys.argv[1]]
+print(int((time.time() - snaps[0]["snaptime"]) // 86400) if snaps and "snaptime" in snaps[0] else -1)
+' "$SNAP"
+}
+
+back_to_clean() {
+    local vmid="$1"
+    if qm status "$vmid" | grep -q running; then
+        qm stop "$vmid" >/dev/null
+    fi
+    qm rollback "$vmid" "$SNAP" >/dev/null && qm start "$vmid" >/dev/null
+}
+
+pending_dnf() {
+    vssh "$1" 'bash -s' <<'EOF'
+sudo dnf -q check-update --refresh >/tmp/cu.txt 2>/tmp/cu.err
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    echo 0
+elif [ "$rc" -eq 100 ]; then
+    awk 'NF==3 && $1 ~ /\./ && $2 ~ /[0-9]/ {print $1}' /tmp/cu.txt | sort -u | wc -l
+else
+    echo ERR
+    cat /tmp/cu.err >&2
+fi
+EOF
+}
+
+pending_apt() {
+    vssh "$1" 'bash -s' <<'EOF'
+if ! sudo apt-get update -qq >/dev/null 2>/tmp/au.err; then
+    echo ERR
+    cat /tmp/au.err >&2
+    exit 0
+fi
+apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst '
+EOF
+}
+
+update_dnf() {
+    vssh "$1" 'bash -s' <<'EOF'
+set -e
+sudo dnf -y upgrade --refresh
+sudo dnf clean all
+EOF
+}
+
+update_apt() {
+    vssh "$1" 'bash -s' <<'EOF'
+set -e
+sudo DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+sudo DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge
+sudo apt-get clean
+EOF
+}
+
+refresh_vm() {
+    local vmid="$1" ip="$2" pm="$3"
+    local age pending reason=""
+
+    age=$(snap_age_days "$vmid")
+    if [ "$age" = "-1" ]; then
+        log "VM $vmid: no '$SNAP' snapshot found, skipping"
+        return 1
+    fi
+
+    log "VM $vmid: rolling back to '$SNAP' (snapshot is $age days old)"
+    if ! back_to_clean "$vmid"; then
+        log "VM $vmid: rollback or start failed"
+        return 1
+    fi
+    if ! wait_ssh "$ip" 240; then
+        log "VM $vmid: no SSH after rollback"
+        return 1
+    fi
+
+    pending=$("pending_${pm}" "$ip" 2>/tmp/sandbox-refresh-err.$$)
+    if [ "$pending" = "ERR" ] || ! [[ "$pending" =~ ^[0-9]+$ ]]; then
+        log "VM $vmid: could not count updates (mirror problem?), keeping the old snapshot:"
+        sed 's/^/    /' /tmp/sandbox-refresh-err.$$
+        rm -f /tmp/sandbox-refresh-err.$$
+        return 1
+    fi
+    rm -f /tmp/sandbox-refresh-err.$$
+
+    [ "$FORCE" -eq 1 ] && reason="forced"
+    [ "$age" -ge "$MAX_AGE_DAYS" ] && reason="${reason:+$reason, }snapshot $age days old"
+    [ "$pending" -ge "$MIN_PENDING" ] && reason="${reason:+$reason, }$pending updates pending"
+
+    if [ -z "$reason" ]; then
+        log "VM $vmid: $pending updates pending, snapshot $age days old: fresh enough, no change"
+        return 0
+    fi
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        log "VM $vmid: would refresh ($reason)"
+        return 0
+    fi
+
+    log "VM $vmid: refreshing ($reason)"
+    if ! "update_${pm}" "$ip" </dev/null >"/tmp/sandbox-refresh-$vmid.log" 2>&1; then
+        log "VM $vmid: update failed, rolling back and keeping the old snapshot. Last lines:"
+        tail -15 "/tmp/sandbox-refresh-$vmid.log" | sed 's/^/    /'
+        back_to_clean "$vmid"
+        return 1
+    fi
+
+    log "VM $vmid: updated, rebooting to check it comes back"
+    vssh "$ip" 'sudo systemctl reboot' </dev/null >/dev/null 2>&1
+    sleep 20
+    if ! wait_ssh "$ip" 300; then
+        log "VM $vmid: did not come back after the reboot, rolling back and keeping the old snapshot"
+        back_to_clean "$vmid"
+        return 1
+    fi
+    local check
+    # shellcheck disable=SC2016  # expanded on the sandbox, not here
+    if ! check=$(vssh "$ip" 'sudo -n true && echo "kernel $(uname -r), system $(systemctl is-system-running)"' </dev/null 2>&1); then
+        log "VM $vmid: post-reboot check failed ($check), rolling back and keeping the old snapshot"
+        back_to_clean "$vmid"
+        return 1
+    fi
+    log "VM $vmid: $check"
+
+    qm shutdown "$vmid" --timeout 180 >/dev/null 2>&1 || qm stop "$vmid" >/dev/null
+    if ! qm delsnapshot "$vmid" "$SNAP"; then
+        log "VM $vmid: could not delete the old snapshot, rolling back"
+        qm rollback "$vmid" "$SNAP" >/dev/null
+        qm start "$vmid" >/dev/null
+        return 1
+    fi
+    if ! qm snapshot "$vmid" "$SNAP" --description "Refreshed $(date '+%F') by sandbox-refresh: $reason" &&
+       ! qm snapshot "$vmid" "$SNAP" --description "Refreshed $(date '+%F') by sandbox-refresh: $reason"; then
+        log "VM $vmid: ERROR: old snapshot deleted but the new one could not be created. VM left stopped. Create it by hand: qm snapshot $vmid $SNAP"
+        return 1
+    fi
+    qm start "$vmid" >/dev/null
+    log "VM $vmid: new '$SNAP' snapshot taken, VM started"
+    return 0
+}
+
+mkdir -p "$STATE_DIR"
+failed=0
+for entry in "${SANDBOXES[@]}"; do
+    IFS=: read -r vmid ip pm <<<"$entry"
+    if [ -n "$ONLY_VM" ] && [ "$ONLY_VM" != "$vmid" ]; then
+        continue
+    fi
+    if ! refresh_vm "$vmid" "$ip" "$pm"; then
+        failed=$((failed + 1))
+    fi
+done
+
+log "done, $failed VM(s) with problems"
+echo "$(date '+%F %T') failed=$failed" >"$STATE_DIR/last-run"
+[ "$failed" -eq 0 ]

@@ -1,0 +1,22 @@
+# Answer file for the unattended Proxmox VE 9 install of the nested sandbox (VM 204).
+# docs/03-proxmox-sandbox.md generates this with the real password hash and key filled in.
+[global]
+keyboard = "en-us"
+country = "ca"
+fqdn = "sbx-pve.sandbox.internal"
+mailto = "root@localhost"
+timezone = "UTC"
+root-password-hashed = "<output of: openssl passwd -6>"
+root-ssh-keys = ["<contents of sandbox_ed25519.pub>"]
+reboot-on-error = false
+
+[network]
+source = "from-answer"
+cidr = "10.99.0.204/24"
+dns = "1.1.1.1"
+gateway = "10.99.0.1"
+filter.ID_NET_NAME_MAC = "*"
+
+[disk-setup]
+filesystem = "ext4"
+disk-list = ["sda"]

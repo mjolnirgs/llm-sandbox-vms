@@ -1,0 +1,8 @@
+# /etc/pve/firewall/<vmid>.fw for each sandbox VM (200-204)
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: ACCEPT
+
+[RULES]
+GROUP sandbox

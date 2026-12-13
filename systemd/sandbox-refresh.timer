@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly refresh of the LLM sandbox VMs
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

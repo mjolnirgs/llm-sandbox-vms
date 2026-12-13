@@ -1,0 +1,21 @@
+# /etc/pve/firewall/cluster.fw
+# Turns the datacenter firewall on with ACCEPT policies, so the host and existing
+# guests are unaffected, and defines the "sandbox" security group used by the
+# sandbox VMs. 10.99.0.10 is the OpenWebUI container's address on the sandbox network.
+# If you already have a cluster.fw, merge the [group sandbox] section into it instead.
+
+[OPTIONS]
+enable: 1
+policy_in: ACCEPT
+policy_out: ACCEPT
+
+[group sandbox]
+IN ACCEPT -source 10.99.0.10 -p tcp -dport 22 -log nolog
+IN ACCEPT -source 10.99.0.10 -p icmp -log nolog
+OUT DROP -dest 10.99.0.1 -log nolog
+OUT DROP -dest 10.0.0.0/8 -log nolog
+OUT DROP -dest 172.16.0.0/12 -log nolog
+OUT DROP -dest 192.168.0.0/16 -log nolog
+OUT DROP -dest 169.254.0.0/16 -log nolog
+OUT DROP -dest fe80::/10 -log nolog
+OUT DROP -dest fc00::/7 -log nolog

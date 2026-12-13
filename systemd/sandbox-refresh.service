@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the LLM sandbox VMs' clean snapshots when stale
+After=pve-guests.service
+Wants=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sandbox-refresh
+TimeoutStartSec=3h
+Nice=10
