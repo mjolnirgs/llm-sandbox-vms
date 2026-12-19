@@ -78,3 +78,5 @@ In order: the last run's log, its result, a run right now, and a forced refresh 
 ## Why only one snapshot
 
 On ZFS-backed storage, Proxmox can only roll back to a VM's newest snapshot. Keeping a "previous" snapshot alongside `clean` would break `reset_sandbox`, so the script replaces `clean` in place, and only after the updated VM has passed its checks.
+
+Next (optional): [6. FortiGate sandbox](06-fortigate-sandbox.md)

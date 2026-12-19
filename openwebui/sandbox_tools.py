@@ -3,8 +3,8 @@ title: Sandbox VMs
 author: mjolnirgs
 author_url: https://github.com/mjolnirgs/llm-sandbox-vms
 license: MIT
-version: 1.0.0
-description: Run commands and write files in isolated test VMs (Rocky Linux 8, Rocky Linux 10, Ubuntu 24.04, Debian 13, Proxmox VE 9), and reset a VM to its clean snapshot.
+version: 1.1.0
+description: Run commands and write files in isolated test VMs (Rocky Linux 8, Rocky Linux 10, Ubuntu 24.04, Debian 13, Proxmox VE 9, a FortiGate-VM and a client behind it), and reset a VM to its clean snapshot.
 """
 
 import asyncio
@@ -25,6 +25,10 @@ SANDBOXES = {
     "ubuntu2404": {"vmid": 202, "ip": "10.99.0.202", "os": "Ubuntu 24.04 LTS (apt)"},
     "debian13": {"vmid": 203, "ip": "10.99.0.203", "os": "Debian 13 trixie (apt)"},
     "pve": {"vmid": 204, "ip": "10.99.0.204", "os": "Proxmox VE 9 on Debian 13 (nested virtualisation; use sudo for qm, pct, pvesh, pveum)"},
+    "fortigate": {"vmid": 205, "ip": "10.99.0.205", "kind": "fortios",
+                  "os": "FortiGate-VM, FortiOS CLI over SSH (port1 10.99.0.205 = WAN, port2 10.99.1.1/24 = test LAN)"},
+    "fgt-client": {"vmid": 206, "ip": "10.99.0.206",
+                   "os": "Debian 13 client on the FortiGate's test LAN (10.99.1.10, default route and DNS through the FortiGate at 10.99.1.1; 10.99.0.206 is management only)"},
 }
 
 ALIASES = {
@@ -33,6 +37,8 @@ ALIASES = {
     "ubuntu": "ubuntu2404", "ubuntu24": "ubuntu2404", "ubuntu-24.04": "ubuntu2404", "noble": "ubuntu2404",
     "debian": "debian13", "debian-13": "debian13", "trixie": "debian13",
     "proxmox": "pve", "pve9": "pve", "proxmox9": "pve", "sbx-pve": "pve",
+    "fgt": "fortigate", "fortios": "fortigate", "sbx-fgt": "fortigate",
+    "fgtclient": "fgt-client", "client": "fgt-client", "fortigate-client": "fgt-client", "sbx-fgtclient": "fgt-client",
 }
 
 
@@ -63,6 +69,12 @@ class Tools:
         )
         ssh_key: str = Field(default="/root/.ssh/sandbox_ed25519")
         ssh_user: str = Field(default="sandbox")
+        fortios_user: str = Field(default="llm", description="FortiGate admin used for the CLI")
+        fortios_ssh_key: str = Field(default="", description="Key for the FortiGate admin; empty = ssh_key")
+        fortios_input: str = Field(
+            default="stdin",
+            description="How CLI commands reach FortiOS: 'stdin' (piped to ssh -T) or 'argument' (one ssh argument)",
+        )
         snapshot_name: str = Field(default="clean")
         default_timeout: int = Field(default=300, description="seconds")
         max_timeout: int = Field(default=1800, description="seconds")
@@ -87,17 +99,28 @@ class Tools:
         cut = len(text) - limit
         return text[:half] + f"\n... [{cut} characters cut] ...\n" + text[-half:]
 
-    async def _ssh(self, ip: str, remote_cmd: str, stdin_data: bytes, timeout: int):
+    async def _ssh(
+        self,
+        ip: str,
+        remote_cmd: Optional[str],
+        stdin_data: bytes,
+        timeout: int,
+        user: Optional[str] = None,
+        key: Optional[str] = None,
+    ):
         args = [
             "ssh",
-            "-i", self.valves.ssh_key,
+            "-i", key or self.valves.ssh_key,
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=15",
-            f"{self.valves.ssh_user}@{ip}",
-            remote_cmd,
         ]
+        if remote_cmd is None:
+            args.append("-T")
+        args.append(f"{user or self.valves.ssh_user}@{ip}")
+        if remote_cmd is not None:
+            args.append(remote_cmd)
         proc = await asyncio.create_subprocess_exec(
             *args,
             stdin=asyncio.subprocess.PIPE,
@@ -115,6 +138,14 @@ class Tools:
             out.decode(errors="replace"),
             err.decode(errors="replace"),
         )
+
+    async def _fortios(self, ip: str, commands: str, timeout: int):
+        key = self.valves.fortios_ssh_key or self.valves.ssh_key
+        user = self.valves.fortios_user
+        if self.valves.fortios_input == "argument":
+            return await self._ssh(ip, commands, b"", timeout, user=user, key=key)
+        text = commands if commands.endswith("\n") else commands + "\n"
+        return await self._ssh(ip, None, text.encode(), timeout, user=user, key=key)
 
     def _session(self) -> aiohttp.ClientSession:
         ctx = ssl.create_default_context(cafile=self.valves.pve_ca_file)
@@ -172,8 +203,9 @@ class Tools:
         for name, sb in SANDBOXES.items():
             lines.append(f"{name}: {sb['os']}, status {statuses.get(name, 'unknown')}")
         lines.append(
-            "Commands run as user 'sandbox' with passwordless sudo. The sandboxes have internet "
-            "access for package installs but cannot reach the local network or each other. "
+            "Commands run as user 'sandbox' with passwordless sudo; the fortigate sandbox takes FortiOS CLI "
+            "instead of shell commands. The sandboxes have internet access but cannot reach the local network "
+            "or each other; fgt-client reaches the internet only through the FortiGate. "
             "Use reset_sandbox to return a VM to its clean state."
         )
         return "\n".join(lines)
@@ -187,12 +219,13 @@ class Tools:
     ) -> str:
         """
         Run a shell command or a multi-line bash script in a sandbox VM and return its exit code, stdout and stderr.
+        For the fortigate sandbox, command is FortiOS CLI instead (one command per line, for example "get system status" or a full "config firewall policy ... end" block); there is no shell there.
         Use this to test scripts, check command options, read man pages (man -P cat <page>) or inspect the real behaviour of a tool on a specific OS before recommending it.
         Commands run as the unprivileged user 'sandbox'; prefix with sudo for anything that needs root (package installs, systemd, files under /etc or /root).
         The script is fed to 'bash -s', so heredocs, pipes and multiple lines work without extra quoting.
         Nothing here affects real systems. If a test leaves the VM broken, call reset_sandbox.
-        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve
-        :param command: the command or bash script to run
+        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve, fortigate, fgt-client
+        :param command: the command or bash script to run (FortiOS CLI lines for fortigate)
         :param timeout_seconds: maximum run time in seconds (default 300, maximum 1800)
         """
         try:
@@ -202,7 +235,10 @@ class Tools:
         sb = SANDBOXES[name]
         timeout = max(5, min(int(timeout_seconds or self.valves.default_timeout), self.valves.max_timeout))
         await self._emit(__event_emitter__, f"Running in {name}...")
-        rc, out, err = await self._ssh(sb["ip"], "bash -s", command.encode(), timeout)
+        if sb.get("kind") == "fortios":
+            rc, out, err = await self._fortios(sb["ip"], command, timeout)
+        else:
+            rc, out, err = await self._ssh(sb["ip"], "bash -s", command.encode(), timeout)
         await self._emit(__event_emitter__, f"Finished in {name} (exit {rc})", done=True)
         return (
             f"sandbox: {name} ({sb['os']})\n"
@@ -223,7 +259,7 @@ class Tools:
         """
         Write a file into a sandbox VM exactly as given (no shell quoting problems), creating parent directories.
         Use this to place a script or config file, then run_in_sandbox to execute or test it (for example bash -n, shellcheck, systemd-analyze verify).
-        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve
+        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve, fgt-client
         :param path: absolute path of the file in the VM, for example /home/sandbox/update.sh or /etc/systemd/system/update.service
         :param content: the full file content
         :param mode: octal permissions, for example 0644 or 0755
@@ -233,6 +269,8 @@ class Tools:
             name = _resolve(sandbox)
         except ValueError as e:
             return str(e)
+        if SANDBOXES[name].get("kind") == "fortios":
+            return "write_file_in_sandbox does not apply to the FortiGate; send configuration as CLI with run_in_sandbox"
         if not path.startswith("/"):
             return "path must be absolute"
         if not re.fullmatch(r"[0-7]{3,4}", mode or ""):
@@ -262,8 +300,9 @@ class Tools:
     ) -> str:
         """
         Roll a sandbox VM back to its clean snapshot and start it again. Everything changed since the snapshot is lost.
-        Use this before a test that needs a fresh system, or after a test broke the VM. Takes about a minute.
-        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve
+        Use this before a test that needs a fresh system, or after a test broke the VM. Takes about a minute (the FortiGate takes longer to boot).
+        The FortiGate and fgt-client are reset separately; reset both for a clean start of a firewall test.
+        :param sandbox: one of rocky8, rocky10, ubuntu2404, debian13, pve, fortigate, fgt-client
         """
         try:
             name = _resolve(sandbox)
@@ -290,7 +329,10 @@ class Tools:
         await self._emit(__event_emitter__, f"Waiting for {name} to accept SSH...")
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            rc, _, _ = await self._ssh(sb["ip"], "true", b"", 15)
+            if sb.get("kind") == "fortios":
+                rc, _, _ = await self._fortios(sb["ip"], "get system status", 20)
+            else:
+                rc, _, _ = await self._ssh(sb["ip"], "true", b"", 15)
             if rc == 0:
                 await self._emit(__event_emitter__, f"{name} is clean and ready", done=True)
                 return f"{name} was rolled back to snapshot '{self.valves.snapshot_name}' and is ready."

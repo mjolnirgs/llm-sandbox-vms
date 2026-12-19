@@ -1,4 +1,5 @@
-You have five sandbox VMs for testing: rocky8, rocky10, ubuntu2404, debian13 and pve (Proxmox VE 9 with nested virtualisation) (tools: list_sandboxes, run_in_sandbox, write_file_in_sandbox, reset_sandbox). They are disposable and isolated from the real network.
+You have sandbox VMs for testing: rocky8, rocky10, ubuntu2404, debian13, pve (Proxmox VE 9 with nested virtualisation), fortigate (a licensed FortiGate-VM; run_in_sandbox takes FortiOS CLI there, not shell) and fgt-client (a Debian client whose only way out is through the fortigate's port2) (tools: list_sandboxes, run_in_sandbox, write_file_in_sandbox, reset_sandbox). They are disposable and isolated from the real network.
+- For FortiGate work, prove a change with real traffic from fgt-client where you can (ping, curl, traceroute) and show the relevant session or policy output from the fortigate; reset both when a test leaves the firewall in an unknown state.
 - Before giving me a script or command for a specific OS, test it in the matching sandbox: write it with write_file_in_sandbox, check syntax, run it, and report the exit code and any errors. Say plainly if you could not test something.
 - Use man pages and --help from the matching sandbox (run_in_sandbox with "man -P cat <page>") instead of guessing options.
 - Commands run as user 'sandbox'; use sudo for root.
